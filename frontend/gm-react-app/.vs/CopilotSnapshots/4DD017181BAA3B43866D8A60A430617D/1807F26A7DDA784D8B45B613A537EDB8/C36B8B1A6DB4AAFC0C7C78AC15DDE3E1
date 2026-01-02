@@ -1,0 +1,240 @@
+﻿import { sm2, sm3, sm4 } from 'sm-crypto';
+import api from '../services/api';
+import { getEncryptedPrivateKey } from './storage';
+import { decryptString, hexToBase64 } from './crypto';
+
+function hexToBytes(hex) {
+  const len = hex.length / 2;
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  }
+  return out;
+}
+
+function base64ToHex(base64) {
+  if (!base64) return null;
+  const binary = atob(base64);
+  let hex = '';
+  for (let i = 0; i < binary.length; i++) {
+    hex += binary.charCodeAt(i).toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+function extractUncompressedFromSpkiHex(spkiHex) {
+  if (!spkiHex) return null;
+  // try direct match for 04 + 128 hex chars
+  const match = spkiHex.match(/04[a-f0-9]{128}/i);
+  if (match) return match[0];
+
+  // fallback: try take last 65 bytes (130 hex chars)
+  if (spkiHex.length >= 130) {
+    const tail = spkiHex.slice(-130);
+    if (tail.startsWith('04')) return tail;
+  }
+
+  // fallback: search for '04' marker and return 130 chars from there
+  const idx = spkiHex.indexOf('04');
+  if (idx >= 0 && spkiHex.length >= idx + 130) {
+    return spkiHex.substr(idx, 130);
+  }
+
+  return null;
+}
+
+function isValidUncompressedPublicHex(hex) {
+  return typeof hex === 'string' && /^04[a-f0-9]{128}$/i.test(hex);
+}
+
+function isLikelySignatureHex(hex) {
+  // simple check: r||s 64+64 = 128 hex chars
+  return typeof hex === 'string' && /^[a-f0-9]{128}$/i.test(hex);
+}
+
+export async function sendMessage({ recipientId, plainText, nonce, timestamp, username, passphrase }) {
+  // 1. get your encrypted privateKeyHex and decrypt
+  const encHexRecord = await getEncryptedPrivateKey(`${username}:hex`);
+  if (!encHexRecord) throw new Error('No encrypted private key hex found for user');
+  const privateKeyHex = await decryptString(encHexRecord, passphrase);
+
+  // 2. get recipient public key hex from server
+  const resp = await api.get(`/users/${recipientId}/public`);
+  const data = resp.data || {};
+  let recipientPublicHex = data.publicKeyHex || data.publicKeySpkiHex || data.publicKey || null;
+
+  // If server returned SPKI PEM or base64, try to extract raw uncompressed key
+  if (!recipientPublicHex) {
+    // try publicKeySpkiBase64
+    const spkiBase64 = data.publicKeySpkiBase64 || null;
+    if (spkiBase64) {
+      try {
+        const spkiHex = base64ToHex(spkiBase64);
+        const extracted = extractUncompressedFromSpkiHex(spkiHex);
+        if (extracted) recipientPublicHex = extracted;
+      } catch (e) {
+        // fallthrough
+      }
+    }
+
+    // try PEM
+    if (!recipientPublicHex && data.publicKeyPem) {
+      try {
+        const pem = data.publicKeyPem;
+        const b64 = pem.replace(/-----BEGIN PUBLIC KEY-----/g, '').replace(/-----END PUBLIC KEY-----/g, '').replace(/\s+/g, '');
+        const spkiHex = base64ToHex(b64);
+        const extracted = extractUncompressedFromSpkiHex(spkiHex);
+        if (extracted) recipientPublicHex = extracted;
+      } catch (e) {
+        // fallthrough
+      }
+    }
+  }
+
+  if (!isValidUncompressedPublicHex(recipientPublicHex)) {
+    console.error('Recipient public key response:', data);
+    throw new Error('Recipient public key not available or in unsupported format (expected uncompressed EC point hex starting with "04")');
+  }
+
+  // 3. generate random 16-byte session key (SM4 key)
+  const webcrypto = (typeof window !== 'undefined' && window.crypto) ? window.crypto : (typeof crypto !== 'undefined' ? crypto : null);
+  if (!webcrypto || !webcrypto.getRandomValues) throw new Error('Web Crypto API not available');
+  const sessionKeyBytes = webcrypto.getRandomValues(new Uint8Array(16));
+  const sessionKeyHex = Array.from(sessionKeyBytes).map(b => b.toString(16).padStart(2, '0')).join('');
+
+  // 4. SM4 encrypt plainText
+  const encryptedMessageHex = sm4.encrypt(plainText, sessionKeyHex);
+  const encryptedMessageBase64 = hexToBase64(encryptedMessageHex);
+
+  // 5. Encrypt session key with recipient SM2 public key (hex output)
+  const encryptedSessionKeyHex = sm2.doEncrypt(sessionKeyHex, recipientPublicHex, 1);
+  const encryptedSessionKeyBase64 = hexToBase64(encryptedSessionKeyHex);
+
+  // 6. Sign message with SM2 using SM3 hash internally
+    const signatureHex = sm2.doSignature(
+        plainText,
+        privateKeyHex,
+        { hash: false }
+    );
+  const signatureBase64 = hexToBase64(signatureHex);
+
+  // 7. POST payload to API with PascalCase keys expected by server
+  const payload = {
+    RecipientId: recipientId,
+    EncryptedMessage: encryptedMessageBase64,
+    EncryptedSessionKey: encryptedSessionKeyBase64,
+    Signature: signatureBase64,
+    Nonce: nonce,
+    Timestamp: timestamp
+  };
+
+  const res = await api.post('/message/send', payload);
+  return res.data;
+}
+
+/**
+ * Decrypts and verifies an incoming message object.
+ * Expects message object with fields: EncryptedMessage (base64), EncryptedSessionKey (base64), Signature (base64), SenderPublic (hex) or SenderId
+ */
+export async function receiveMessage({ message, username, passphrase }) {
+  if (!message) throw new Error('No message provided');
+
+  // 1. Get recipient private key (decrypt local storage)
+  const encHexRecord = await getEncryptedPrivateKey(`${username}:hex`);
+  if (!encHexRecord) throw new Error('No encrypted private key hex found for user');
+  const privateKeyHex = await decryptString(encHexRecord, passphrase);
+  if (!privateKeyHex) throw new Error('Failed to decrypt private key with provided passphrase');
+  if (typeof privateKeyHex !== 'string' || privateKeyHex.length < 60) throw new Error('Decrypted private key appears invalid');
+
+  // 2. Get sender public key (try message.SenderPublic first, otherwise fetch by id)
+  let senderPublicHex = message.SenderPublic || message.senderPublic || message.senderPublicKeyHex || message.senderPublicKey || null;
+  if (!senderPublicHex && (message.SenderId || message.senderId || message.sender)) {
+    const senderId = message.SenderId || message.senderId || message.sender;
+    const resp = await api.get(`/users/${senderId}/public`);
+    const data = resp.data || {};
+    senderPublicHex = data.publicKeyHex || data.publicKeySpkiHex || data.publicKey || null;
+
+    if (!senderPublicHex) {
+      const spkiBase64 = data.publicKeySpkiBase64 || null;
+      if (spkiBase64) {
+        try {
+          const spkiHex = base64ToHex(spkiBase64);
+          const extracted = extractUncompressedFromSpkiHex(spkiHex);
+          if (extracted) senderPublicHex = extracted;
+        } catch (e) {}
+      }
+      if (!senderPublicHex && data.publicKeyPem) {
+        try {
+          const pem = data.publicKeyPem;
+          const b64 = pem.replace(/-----BEGIN PUBLIC KEY-----/g, '').replace(/-----END PUBLIC KEY-----/g, '').replace(/\s+/g, '');
+          const spkiHex = base64ToHex(b64);
+          const extracted = extractUncompressedFromSpkiHex(spkiHex);
+          if (extracted) senderPublicHex = extracted;
+        } catch (e) {}
+      }
+    }
+  }
+  if (!isValidUncompressedPublicHex(senderPublicHex)) {
+    throw new Error('Sender public key not available or in unsupported format (expected uncompressed EC point hex starting with "04")');
+  }
+
+  // 3. Convert base64 payloads back to hex
+  const encSessionKeyB64 = message.EncryptedSessionKey || message.encryptedSessionKey || message.encryptedSessionKeyBase64 || message.EncryptedSessionKeyBase64;
+  const encMessageB64 = message.EncryptedMessage || message.encryptedMessage || message.encryptedMessageBase64 || message.EncryptedMessageBase64;
+  const sigB64 = message.Signature || message.signature || message.SignatureBase64 || message.signatureBase64;
+
+  if (!encSessionKeyB64) throw new Error('Encrypted session key missing from message');
+  if (!encMessageB64) throw new Error('Encrypted message missing from message');
+  if (!sigB64) throw new Error('Signature missing from message');
+
+  const encryptedSessionKeyHex = base64ToHex(encSessionKeyB64);
+  const encryptedMessageHex = base64ToHex(encMessageB64);
+  const signatureHex = base64ToHex(sigB64);
+
+  if (!encryptedSessionKeyHex) throw new Error('Failed to convert EncryptedSessionKey from base64 to hex');
+  if (!encryptedMessageHex) throw new Error('Failed to convert EncryptedMessage from base64 to hex');
+  if (!signatureHex) throw new Error('Failed to convert Signature from base64 to hex');
+
+  // 4. Decrypt session key using recipient private key (SM2)
+  let sessionKeyHex;
+  try {
+    sessionKeyHex = sm2.doDecrypt(encryptedSessionKeyHex, privateKeyHex, 1);
+  } catch (e) {
+    console.error('SM2 doDecrypt error', { e, encryptedSessionKeyHex, privateKeyHex });
+    throw new Error('Failed to SM2-decrypt session key. Input data or private key may be invalid');
+  }
+  if (!sessionKeyHex) throw new Error('SM2 decryption returned empty session key');
+
+  // 5. Decrypt message using SM4 and the session key
+  let decryptedMessage;
+  try {
+    decryptedMessage = sm4.decrypt(encryptedMessageHex, sessionKeyHex);
+  } catch (e) {
+    console.error('SM4 decrypt error', { e, encryptedMessageHex, sessionKeyHex });
+    throw new Error('Failed to SM4-decrypt message using session key');
+  }
+
+  // 6. Verify signature using sender public key (SM2)
+  let isSignatureValid = false;
+  if (!isLikelySignatureHex(signatureHex)) {
+    throw new Error('Signature format invalid (expected 128-hex r||s)');
+  }
+  try {
+    // prefer doVerifySignature if available
+    if (typeof sm2.doVerifySignature === 'function') {
+      isSignatureValid = sm2.doVerifySignature(decryptedMessage, signatureHex, senderPublicHex, { hash: false });
+    } else if (typeof sm2.doVerify === 'function') {
+      isSignatureValid = sm2.doVerify(decryptedMessage, signatureHex, senderPublicHex, { hash: false });
+    } else {
+      throw new Error('No SM2 verify function available in sm-crypto');
+    }
+  } catch (e) {
+    console.error('SM2 verify error', { e, decryptedMessage, signatureHex, senderPublicHex });
+    throw new Error('Failed to verify SM2 signature. Public key or signature may be invalid');
+  }
+
+  return {
+    decryptedMessage,
+    isSignatureValid
+  };
+}

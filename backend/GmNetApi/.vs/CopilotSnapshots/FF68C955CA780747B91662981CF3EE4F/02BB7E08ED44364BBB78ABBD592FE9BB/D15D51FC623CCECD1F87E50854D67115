@@ -1,0 +1,13 @@
+﻿using System;
+
+namespace GmNetApi.DTOs;
+
+public class ViewMessageDto
+{
+    public int Id { get; set; }
+    public int SenderId { get; set; }
+    public string SenderUsername { get; set; } = string.Empty;
+    public string DecryptedMessage { get; set; } = string.Empty;
+    public bool IsSignatureValid { get; set; }
+    public DateTime Timestamp { get; set; }
+}

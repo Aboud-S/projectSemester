@@ -1,0 +1,93 @@
+﻿using System;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Mvc;
+using GmNetApi.Data;
+using GmNetApi.DTOs;
+using GmNetApi.Models;
+using GmNetApi.Services;
+using Microsoft.EntityFrameworkCore;
+using BCrypt.Net;
+using Org.BouncyCastle.Crypto;
+using Org.BouncyCastle.Security;
+using Org.BouncyCastle.Asn1.X509;
+using Org.BouncyCastle.Asn1.Pkcs;
+using Org.BouncyCastle.Pkcs;
+using Org.BouncyCastle.X509;
+using Org.BouncyCastle.X509.Extension;
+using Org.BouncyCastle.Crypto.Parameters;
+
+namespace GmNetApi.Controllers
+{
+    [ApiController]
+    [Route("api/[controller]")]
+    public class AuthController : ControllerBase
+    {
+        private readonly ApplicationDbContext _context;
+        private readonly JwtService _jwtService;
+        private readonly Sm2SignatureService _sm2Service;
+        private readonly LoggingService _loggingService;
+        private readonly IKeyProtectionService _keyProtectionService;
+
+        public AuthController(ApplicationDbContext context, JwtService jwtService, Sm2SignatureService sm2Service, LoggingService loggingService, IKeyProtectionService keyProtectionService)
+        {
+            _context = context;
+            _jwtService = jwtService;
+            _sm2Service = sm2Service;
+            _loggingService = loggingService;
+            _keyProtectionService = keyProtectionService;
+        }
+
+        [HttpPost("register")]
+        public async Task<IActionResult> Register(RegisterDto registerDto)
+        {
+            if (await _context.Users.AnyAsync(u => u.Username == registerDto.Username))
+            {
+                return BadRequest("Username already exists.");
+            }
+
+            var (publicKey, privateKey) = _sm2Service.GenerateKeyPair();
+            var publicKeyBytes = SubjectPublicKeyInfoFactory.CreateSubjectPublicKeyInfo(publicKey).GetEncoded();
+            var privateKeyBytes = PrivateKeyInfoFactory.CreatePrivateKeyInfo(privateKey).GetEncoded();
+
+            var user = new User
+            {
+                Username = registerDto.Username,
+                PasswordHash = BCrypt.Net.BCrypt.HashPassword(registerDto.Password), //
+                Role = registerDto.Username.ToLower() == "admin" ? "Admin" : "User",  
+                Sm2PublicKey = Convert.ToBase64String(publicKeyBytes),
+                // Protect private key bytes before storing
+                Sm2PrivateKey = _keyProtectionService.ProtectToBase64(privateKeyBytes)
+            };
+
+            _context.Users.Add(user);
+            await _context.SaveChangesAsync();
+
+            await _loggingService.LogSecurityEvent(user.Id, "UserRegistration", $"User '{user.Username}' with role '{user.Role}' registered successfully.");
+
+            return Ok(new { message = "User registered successfully" });
+        }
+
+        [HttpPost("login")]
+        public async Task<IActionResult> Login(LoginDto loginDto)
+        {
+            var user = await _context.Users.FirstOrDefaultAsync(u => u.Username == loginDto.Username);
+
+            if (user == null || !BCrypt.Net.BCrypt.Verify(loginDto.Password, user.PasswordHash))
+            {
+                await _loggingService.LogSecurityEvent(0, "LoginFailed", $"Failed login attempt for username '{loginDto.Username}'.");
+                return Unauthorized("Invalid credentials.");
+            }
+
+            var token = _jwtService.GenerateToken(user);
+
+            await _loggingService.LogSecurityEvent(user.Id, "LoginSuccess", $"User '{user.Username}' logged in successfully.");
+
+            return Ok(new UserDto
+            {
+                Id = user.Id,
+                Username = user.Username,
+                Token = token
+            });
+        }
+    }
+}

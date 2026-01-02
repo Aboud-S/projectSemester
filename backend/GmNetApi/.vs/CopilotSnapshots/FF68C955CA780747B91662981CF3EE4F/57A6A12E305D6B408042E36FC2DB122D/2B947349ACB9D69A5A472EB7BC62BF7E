@@ -1,0 +1,59 @@
+﻿using Org.BouncyCastle.Asn1.GM;
+using Org.BouncyCastle.Crypto;
+using Org.BouncyCastle.Crypto.Parameters;
+using Org.BouncyCastle.Security;
+using Org.BouncyCastle.Asn1.X9;
+using Org.BouncyCastle.Crypto.Engines;
+
+namespace GmNetApi.Services;
+
+public class Sm2SignatureService
+{
+
+    public (AsymmetricKeyParameter publicKey, AsymmetricKeyParameter privateKey) GenerateKeyPair()
+    {
+        X9ECParameters ecParams = GMNamedCurves.GetByName("sm2p256v1");
+        // math params to curve
+        ECDomainParameters domainParams = new ECDomainParameters(ecParams.Curve, ecParams.G, ecParams.N, ecParams.H, ecParams.GetSeed());
+        var keyGenParams = new ECKeyGenerationParameters(domainParams, new SecureRandom());
+
+        var generator = GeneratorUtilities.GetKeyPairGenerator("EC");
+        generator.Init(keyGenParams);
+
+        var keyPair = generator.GenerateKeyPair();
+        return (keyPair.Public, keyPair.Private);
+    }
+
+    public byte[] Sign(byte[] messageHash, AsymmetricKeyParameter privateKey)
+    {
+        var signer = SignerUtilities.GetSigner("SM3withSM2");
+        signer.Init(true, privateKey);
+        signer.BlockUpdate(messageHash, 0, messageHash.Length);
+        return signer.GenerateSignature();
+    }
+
+    public bool Verify(byte[] messageHash, byte[] signature, AsymmetricKeyParameter publicKey)
+    {
+        var signer = SignerUtilities.GetSigner("SM3withSM2");
+        signer.Init(false, publicKey);
+        signer.BlockUpdate(messageHash, 0, messageHash.Length);
+        return signer.VerifySignature(signature);
+    }
+
+    // Enc data with the publickey  hybrid encryption
+    public byte[] Encrypt(byte[] data, AsymmetricKeyParameter publicKey)
+    {
+        var sm2Engine = new SM2Engine();
+        sm2Engine.Init(true, new ParametersWithRandom(publicKey, new SecureRandom()));
+        return sm2Engine.ProcessBlock(data, 0, data.Length);
+    }
+
+    // Dec data with the private key
+    public byte[] Decrypt(byte[] encryptedData, AsymmetricKeyParameter privateKey)
+    {
+        var sm2Engine = new SM2Engine();
+        sm2Engine.Init(false, privateKey);
+        return sm2Engine.ProcessBlock(encryptedData, 0, encryptedData.Length);
+    }
+
+}

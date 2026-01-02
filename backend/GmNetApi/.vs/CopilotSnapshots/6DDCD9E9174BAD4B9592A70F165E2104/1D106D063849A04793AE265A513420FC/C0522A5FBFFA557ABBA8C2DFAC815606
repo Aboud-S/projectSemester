@@ -1,0 +1,136 @@
+﻿using System;
+using System.Security.Claims;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using GmNetApi.Data;
+using GmNetApi.DTOs;
+using GmNetApi.Services;
+using Microsoft.EntityFrameworkCore;
+using Org.BouncyCastle.Security;
+using Org.BouncyCastle.Asn1.X509;
+using System.Linq;
+using Org.BouncyCastle.Asn1.Pkcs;
+using GmNetApi.Models;
+namespace GmNetApi.Controllers;
+[Authorize]
+[ApiController]
+[Route("api/[controller]")]
+public class MessageController : ControllerBase {
+    private readonly ApplicationDbContext _context;
+    private readonly Sm3HashService _sm3HashService;
+    private readonly Sm2SignatureService _sm2SignatureService;
+    private readonly Sm4EncryptionService _sm4EncryptionService;
+    private readonly Bb84SimulationService _bb84Service;
+    private readonly ReplayProtectionService _replayProtectionService;
+    private readonly LoggingService _loggingService;
+    private readonly StatisticalAnalysisService _statisticalAnalysisService;
+
+    public MessageController(ApplicationDbContext c, Sm3HashService sm3, Sm2SignatureService sm2, Sm4EncryptionService sm4, Bb84SimulationService bb84, ReplayProtectionService replay, LoggingService log, StatisticalAnalysisService stats) {
+        _context = c; _sm3HashService = sm3; _sm2SignatureService = sm2; _sm4EncryptionService = sm4; _bb84Service = bb84; _replayProtectionService = replay; _loggingService = log; _statisticalAnalysisService = stats;
+    }
+    
+    [HttpPost("send")]
+    public async Task<IActionResult> SendMessage(SendMessageDto sendMessageDto) {
+        
+        var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier);
+        if (userIdClaim == null) return Unauthorized();
+        
+        var userId = int.Parse(userIdClaim.Value);
+        var user = await _context.Users.FindAsync(userId);
+        
+        if (user == null) return NotFound("User not found.");
+
+        var receiver = await _context.Users.FindAsync(sendMessageDto.ReceiverId);
+        if (receiver == null) return NotFound("Receiver not found.");
+
+        if (!await _replayProtectionService.IsNonceValid(sendMessageDto.Nonce, sendMessageDto.Timestamp)) {
+            await _loggingService.LogSecurityEvent(userId, "ReplayAttack", "Invalid nonce or timestamp.");
+            return BadRequest("Invalid nonce or timestamp. Possible replay attack.");
+        }
+
+        var sessionKey = _bb84Service.GenerateSharedKey();
+        
+        await _loggingService.LogSecurityEvent(userId, "QKD", "BB84 simulation completed.");
+        
+        var messageHash = _sm3HashService.ComputeHash(sendMessageDto.PlainText);
+        var privateKey = PrivateKeyFactory.CreateKey(Convert.FromBase64String(user.Sm2PrivateKey));
+        var signature = _sm2SignatureService.Sign(messageHash, privateKey);
+        
+        await _loggingService.LogSecurityEvent(userId, "DigitalSignature", "Message signed with SM2.");
+        
+        var encryptedMessage = _sm4EncryptionService.Encrypt(sendMessageDto.PlainText, sessionKey);
+        var publicKey = PublicKeyFactory.CreateKey(Convert.FromBase64String(user.Sm2PublicKey));
+        var isSignatureValid = _sm2SignatureService.Verify(messageHash, signature, publicKey);
+        
+        await _loggingService.LogSecurityEvent(userId, "SignatureVerification", $"Verification result: {isSignatureValid}");
+        
+        var entropy = _statisticalAnalysisService.CalculateShannonEntropy(encryptedMessage);
+        var frequency = _statisticalAnalysisService.GetByteFrequencyDistribution(encryptedMessage);
+
+        // persist message so receiver can retrieve and verify
+        var msg = new Message {
+            SenderId = userId,
+            ReceiverId = sendMessageDto.ReceiverId,
+            EncryptedMessageBase64 = Convert.ToBase64String(encryptedMessage),
+            SignatureBase64 = Convert.ToBase64String(signature),
+            Timestamp = DateTime.UtcNow,
+            SessionKeyBase64 = Convert.ToBase64String(sessionKey)
+        };
+        _context.Messages.Add(msg);
+        await _context.SaveChangesAsync();
+
+        var response = new MessageResponseDto {
+            OriginalMessage = sendMessageDto.PlainText,
+            EncryptedMessageBase64 = Convert.ToBase64String(encryptedMessage),
+            SignatureBase64 = Convert.ToBase64String(signature),
+            IsSignatureValid = isSignatureValid,
+            ShannonEntropy = entropy,
+            ByteFrequencyDistribution = frequency.OrderBy(kv => kv.Key).ToDictionary(kv => kv.Key, kv => kv.Value)
+        };
+        return Ok(response);
+    }
+    
+    [HttpGet("inbox")]
+    public async Task<IActionResult> GetInbox() {
+        var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier);
+        if (userIdClaim == null) return Unauthorized();
+        var userId = int.Parse(userIdClaim.Value);
+        var messages = await _context.Messages.Where(m => m.ReceiverId == userId).OrderByDescending(m => m.Timestamp).ToListAsync();
+        return Ok(messages);
+    }
+
+    [HttpPost("verify/{messageId}")]
+    public async Task<IActionResult> VerifyMessage(int messageId) {
+        var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier);
+        if (userIdClaim == null) return Unauthorized();
+        var userId = int.Parse(userIdClaim.Value);
+
+        var msg = await _context.Messages.FindAsync(messageId);
+        if (msg == null) return NotFound();
+        if (msg.ReceiverId != userId) return Forbid();
+
+        // load sender public key
+        var sender = await _context.Users.FindAsync(msg.SenderId);
+        if (sender == null) return NotFound("Sender not found.");
+
+        var publicKey = PublicKeyFactory.CreateKey(Convert.FromBase64String(sender.Sm2PublicKey));
+        var signature = Convert.FromBase64String(msg.SignatureBase64);
+        var cipherBytes = Convert.FromBase64String(msg.EncryptedMessageBase64);
+
+        // decrypt using stored session key (for demo)
+        var sessionKey = Convert.FromBase64String(msg.SessionKeyBase64);
+        var plain = _sm4EncryptionService.Decrypt(cipherBytes, sessionKey);
+
+        var messageHash = _sm3HashService.ComputeHash(plain);
+        var verified = _sm2SignatureService.Verify(messageHash, signature, publicKey);
+
+        return Ok(new { Verified = verified, PlainText = plain });
+    }
+    
+    [HttpGet("logs")]
+    public async Task<IActionResult> GetLogs() {
+        var logs = await _context.SecurityLogs.OrderByDescending(l => l.Timestamp).ToListAsync();
+        return Ok(logs);
+    }
+}

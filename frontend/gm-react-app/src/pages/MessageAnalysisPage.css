@@ -1,0 +1,57 @@
+.chart-container {
+    width: 100%;
+    min-width: 800px;
+}
+
+.chart-wrapper {
+    height: 300px;
+    border-left: 2px solid #666;
+    border-bottom: 2px solid #666;
+    background: #f8fafc;
+    position: relative;
+    overflow: hidden;
+}
+
+.chart-bars {
+    display: flex;
+    height: 100%;
+    align-items: flex-end; /* This is key - aligns all bars to bottom */
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    right: 0;
+}
+
+.bar-item {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    height: 100%;
+    flex: 1;
+    min-width: 1px;
+    position: relative;
+}
+
+.bar-container {
+    height: 100%;
+    width: 100%;
+    display: flex;
+    align-items: flex-end; /* This aligns the bar to the bottom */
+}
+
+.bar {
+    background: linear-gradient(to top, #007bff, #0056b3);
+    border-radius: 2px 2px 0 0;
+    transition: all 0.2s ease;
+    width: 90%;
+    margin: 0 auto;
+    position: relative;
+}
+
+    .bar:hover {
+        background: linear-gradient(to top, #ff6b6b, #ee5a52);
+        transform: scaleX(1.5);
+        z-index: 10;
+    }
+
+/* Rest of the CSS remains the same for tooltips and labels */

@@ -1,0 +1,262 @@
+﻿using System;
+using System.Linq;
+using System.Security.Claims;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using GmNetApi.Data;
+using GmNetApi.DTOs;
+using GmNetApi.Models;
+using GmNetApi.Services;
+using Microsoft.EntityFrameworkCore;
+using Org.BouncyCastle.Security;
+using Org.BouncyCastle.Asn1.Pkcs;
+using Org.BouncyCastle.Asn1.X509;
+
+namespace GmNetApi.Controllers
+{
+    [Authorize]
+    [ApiController]
+    [Route("api/[controller]")]
+    public class MessageController : ControllerBase
+    {
+        private readonly ApplicationDbContext _context;
+        private readonly Sm3HashService _sm3HashService;
+        private readonly Sm2SignatureService _sm2SignatureService;
+        private readonly Sm4EncryptionService _sm4EncryptionService;
+        private readonly Bb84SimulationService _bb84Service;
+        private readonly IKyberService _kyberService;
+        private readonly ReplayProtectionService _replayProtectionService;
+        private readonly LoggingService _loggingService;
+        private readonly StatisticalAnalysisService _statisticalAnalysisService;
+        private readonly IKeyProtectionService _keyProtectionService;
+
+        public MessageController(
+            ApplicationDbContext context,
+            Sm3HashService sm3HashService,
+            Sm2SignatureService sm2SignatureService,
+            Sm4EncryptionService sm4EncryptionService,
+            Bb84SimulationService bb84Service,
+            IKyberService kyberService,
+            ReplayProtectionService replayProtectionService,
+            LoggingService loggingService,
+            StatisticalAnalysisService statisticalAnalysisService,
+            IKeyProtectionService keyProtectionService)
+        {
+            _context = context;
+            _sm3HashService = sm3HashService;
+            _sm2SignatureService = sm2SignatureService;
+            _sm4EncryptionService = sm4EncryptionService;
+            _bb84Service = bb84Service;
+            _kyberService = kyberService;
+            _replayProtectionService = replayProtectionService;
+            _loggingService = loggingService;
+            _statisticalAnalysisService = statisticalAnalysisService;
+            _keyProtectionService = keyProtectionService;
+        }
+
+        [HttpGet("users")]
+        public async Task<IActionResult> GetUsers()
+        {
+            var currentUserId = int.Parse(User.FindFirst(ClaimTypes.NameIdentifier).Value);
+            var users = await _context.Users
+                .Where(u => u.Id != currentUserId)
+                .Select(u => new UserListDto { Id = u.Id, Username = u.Username })
+                .ToListAsync();
+            return Ok(users);
+        }
+
+        [HttpPost("send")]
+        public async Task<IActionResult> SendMessage(SendP2PMessageDto messageDto)
+        {
+            var senderId = int.Parse(User.FindFirst(ClaimTypes.NameIdentifier).Value);
+            var sender = await _context.Users.FindAsync(senderId);
+            var recipient = await _context.Users.FindAsync(messageDto.RecipientId);
+
+            if (sender == null || recipient == null) return NotFound("Sender or recipient not found.");
+            if (!await _replayProtectionService.IsNonceValid(messageDto.Nonce, messageDto.Timestamp)) return BadRequest("Invalid nonce or timestamp.");
+
+            byte[] sessionKey;
+            byte[] encryptedSessionKeyBytes;
+
+            // If recipient has a Kyber public key, use Kyber KEM to derive session key (post-quantum).
+            if (!string.IsNullOrEmpty(recipient.KyberPublicKey))
+            {
+                var kyPub = Convert.FromBase64String(recipient.KyberPublicKey);
+                var (ct, ss) = _kyberService.Encapsulate(kyPub);
+                sessionKey = ss; // use KEM shared secret as session key
+                encryptedSessionKeyBytes = ct;
+            }
+            else
+            {
+                // fallback: use BB84 simulation and encrypt session key with recipient SM2 public key (legacy)
+                sessionKey = _bb84Service.GenerateSharedKey();
+                var recipientPublicKey = PublicKeyFactory.CreateKey(Convert.FromBase64String(recipient.Sm2PublicKey));
+                encryptedSessionKeyBytes = _sm2SignatureService.Encrypt(sessionKey, recipientPublicKey);
+            }
+
+            var encryptedMessage = _sm4EncryptionService.Encrypt(messageDto.PlainText, sessionKey);
+            var messageHash = _sm3HashService.ComputeHash(messageDto.PlainText);
+
+            // Unprotect sender private key bytes before using
+            var senderPrivateKeyBytes = _keyProtectionService.UnprotectFromBase64(sender.Sm2PrivateKey);
+            var senderPrivateKey = PrivateKeyFactory.CreateKey(senderPrivateKeyBytes);
+            var signature = _sm2SignatureService.Sign(messageHash, senderPrivateKey);
+
+            var message = new Message
+            {
+                SenderId = senderId,
+                RecipientId = messageDto.RecipientId,
+                EncryptedMessage = Convert.ToBase64String(encryptedMessage),
+                EncryptedSessionKey = Convert.ToBase64String(encryptedSessionKeyBytes),
+                Signature = Convert.ToBase64String(signature),
+                Timestamp = messageDto.Timestamp
+            };
+
+            _context.Messages.Add(message);
+            await _context.SaveChangesAsync();
+            await _loggingService.LogSecurityEvent(senderId, "SendMessage", $"User {sender.Username} sent a message to {recipient.Username}.");
+
+            // Role-based response
+            if (User.IsInRole("Admin"))
+            {
+                var entropy = _statisticalAnalysisService.CalculateShannonEntropy(encryptedMessage);
+                var frequency = _statisticalAnalysisService.GetByteFrequencyDistribution(encryptedMessage);
+                return Ok(new
+                {
+                    message = "Message sent successfully.",
+                    analysis = new
+                    {
+                        shannonEntropy = entropy,
+                        byteFrequencyDistribution = frequency.OrderBy(kv => kv.Key).ToDictionary(kv => kv.Key, kv => kv.Value)
+                    }
+                });
+            }
+
+            return Ok(new { message = "Message sent successfully." });
+        }
+
+        [HttpGet("inbox")]
+        public async Task<IActionResult> GetInbox()
+        {
+            var recipientId = int.Parse(User.FindFirst(ClaimTypes.NameIdentifier).Value);
+            var messages = await _context.Messages
+                .Where(m => m.RecipientId == recipientId)
+                .Include(m => m.Sender)
+                .Select(m => new InboxMessageDto { Id = m.Id, SenderId = m.SenderId, SenderUsername = m.Sender.Username, Timestamp = m.Timestamp })
+                .OrderByDescending(m => m.Timestamp)
+                .ToListAsync();
+            return Ok(messages);
+        }
+
+        [HttpGet("view/{id}")]
+        public async Task<IActionResult> ViewMessage(int id)
+        {
+            var recipientId = int.Parse(User.FindFirst(ClaimTypes.NameIdentifier).Value);
+            var message = await _context.Messages.Include(m => m.Sender).FirstOrDefaultAsync(m => m.Id == id && m.RecipientId == recipientId);
+
+            if (message == null) return NotFound("Message not found or you are not the recipient.");
+
+            var recipient = await _context.Users.FindAsync(recipientId);
+
+            byte[] sessionKey;
+            var encryptedSessionKeyBytes = Convert.FromBase64String(message.EncryptedSessionKey);
+
+            if (!string.IsNullOrEmpty(recipient.KyberPrivateKey))
+            {
+                // Unprotect recipient Kyber private key and decapsulate
+                var recipientKyPrivBytes = _keyProtectionService.UnprotectFromBase64(recipient.KyberPrivateKey);
+                sessionKey = _kyberService.Decapsulate(encryptedSessionKeyBytes, recipientKyPrivBytes);
+            }
+            else
+            {
+                // fallback: use SM2 private key to decrypt session key (legacy)
+                var recipientPrivateKeyBytes = _keyProtectionService.UnprotectFromBase64(recipient.Sm2PrivateKey);
+                var recipientPrivateKey = PrivateKeyFactory.CreateKey(recipientPrivateKeyBytes);
+                sessionKey = _sm2SignatureService.Decrypt(encryptedSessionKeyBytes, recipientPrivateKey);
+            }
+
+            var decryptedMessage = _sm4EncryptionService.Decrypt(Convert.FromBase64String(message.EncryptedMessage), sessionKey);
+            var messageHash = _sm3HashService.ComputeHash(decryptedMessage);
+            var senderPublicKey = PublicKeyFactory.CreateKey(Convert.FromBase64String(message.Sender.Sm2PublicKey));
+            var isSignatureValid = _sm2SignatureService.Verify(messageHash, Convert.FromBase64String(message.Signature), senderPublicKey);
+
+            await _loggingService.LogSecurityEvent(recipientId, "ViewMessage", $"User {recipient.Username} viewed message from {message.Sender.Username}. Sig valid: {isSignatureValid}.");
+
+            return Ok(new ViewMessageDto
+            {
+                Id = message.Id,
+                SenderId = message.SenderId,
+                SenderUsername = message.Sender.Username,
+                DecryptedMessage = decryptedMessage,
+                IsSignatureValid = isSignatureValid,
+                Timestamp = message.Timestamp
+            });
+        }
+
+        [HttpGet("logs")]
+        [Authorize(Roles = "Admin")] // Secure this endpoint
+        public async Task<IActionResult> GetLogs()
+        {
+            var logs = await _context.SecurityLogs.OrderByDescending(l => l.Timestamp).ToListAsync();
+            return Ok(logs);
+        }
+
+        /// <summary>
+        /// [Admin Only] Gets a list of all messages exchanged in the system.
+        /// </summary>
+        [HttpGet("all")]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> GetAllMessages()
+        {
+            var messages = await _context.Messages
+                .Include(m => m.Sender)
+                .Include(m => m.Recipient)
+                .Select(m => new AdminMessageViewDto
+                {
+                    Id = m.Id,
+                    SenderUsername = m.Sender.Username,
+                    RecipientUsername = m.Recipient.Username,
+                    Timestamp = m.Timestamp
+                })
+                .OrderByDescending(m => m.Timestamp)
+                .ToListAsync();
+
+            return Ok(messages);
+        }
+
+        /// <summary>
+        /// [Admin Only] Performs statistical analysis on a specific encrypted message.
+        /// </summary>
+        [HttpGet("analysis/{id}")]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> GetMessageAnalysis(int id)
+        {
+            var message = await _context.Messages.FindAsync(id);
+
+            if (message == null)
+            {
+                return NotFound("Message not found.");
+            }
+
+            var encryptedMessageBytes = Convert.FromBase64String(message.EncryptedMessage);
+            var entropy = _statisticalAnalysisService.CalculateShannonEntropy(encryptedMessageBytes);
+            var frequency = _statisticalAnalysisService.GetByteFrequencyDistribution(encryptedMessageBytes);
+
+            var analysisResult = new
+            {
+                messageId = message.Id,
+                shannonEntropy = entropy,
+                byteFrequencyDistribution = frequency.OrderBy(kv => kv.Key).ToDictionary(kv => kv.Key, kv => kv.Value)
+            };
+
+            await _loggingService.LogSecurityEvent(
+                int.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)),
+                "AdminAnalysis",
+                $"Admin user performed statistical analysis on message ID {id}."
+            );
+
+            return Ok(analysisResult);
+        }
+    }
+}

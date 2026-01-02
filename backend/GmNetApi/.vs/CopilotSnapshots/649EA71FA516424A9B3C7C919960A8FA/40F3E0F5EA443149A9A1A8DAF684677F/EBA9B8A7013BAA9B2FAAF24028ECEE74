@@ -1,0 +1,38 @@
+﻿using Microsoft.EntityFrameworkCore.Migrations;
+
+#nullable disable
+
+namespace GmNetApi.Migrations
+{
+    public partial class AddUserIdToNonceRecords : Migration
+    {
+        protected override void Up(MigrationBuilder migrationBuilder)
+        {
+            // Add UserId column with default 0 for existing rows to remain valid.
+            migrationBuilder.AddColumn<int>(
+                name: "UserId",
+                table: "NonceRecords",
+                type: "int",
+                nullable: false,
+                defaultValue: 0);
+
+            // Create unique index per-user on (UserId, Nonce) to enforce uniqueness atomically.
+            migrationBuilder.CreateIndex(
+                name: "IX_NonceRecords_UserId_Nonce",
+                table: "NonceRecords",
+                columns: new[] { "UserId", "Nonce" },
+                unique: true);
+        }
+
+        protected override void Down(MigrationBuilder migrationBuilder)
+        {
+            migrationBuilder.DropIndex(
+                name: "IX_NonceRecords_UserId_Nonce",
+                table: "NonceRecords");
+
+            migrationBuilder.DropColumn(
+                name: "UserId",
+                table: "NonceRecords");
+        }
+    }
+}

@@ -1,0 +1,58 @@
+﻿import { sm2, sm3, sm4 } from 'sm-crypto';
+import api from '../services/api';
+import { getEncryptedPrivateKey } from './storage';
+import { decryptString, hexToBase64 } from './crypto';
+
+function hexToBytes(hex) {
+  const len = hex.length / 2;
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  }
+  return out;
+}
+
+export async function sendMessage({ recipientId, plainText, nonce, timestamp, username, passphrase }) {
+  // 1. get your encrypted privateKeyHex and decrypt
+  const encHexRecord = await getEncryptedPrivateKey(`${username}:hex`);
+  if (!encHexRecord) throw new Error('No encrypted private key hex found for user');
+  const privateKeyHex = await decryptString(encHexRecord, passphrase);
+
+  // 2. get recipient public key hex from server
+  const resp = await api.get(`/users/${recipientId}/public`);
+  const recipientPublicHex = resp.data.publicKeyHex;
+  if (!recipientPublicHex) throw new Error('Recipient public key not available');
+
+  // 3. generate random 16-byte session key (SM4 key)
+  const sessionKeyBytes = crypto.getRandomValues(new Uint8Array(16));
+  const sessionKeyHex = Array.from(sessionKeyBytes).map(b => b.toString(16).padStart(2, '0')).join('');
+
+  // 4. SM4 encrypt plainText
+  const encryptedMessageHex = sm4.encrypt(plainText, sessionKeyHex);
+  const encryptedMessageBase64 = hexToBase64(encryptedMessageHex);
+
+  // 5. Encrypt session key with recipient SM2 public key (hex output)
+  const encryptedSessionKeyHex = sm2.doEncrypt(sessionKeyHex, recipientPublicHex, 1);
+  const encryptedSessionKeyBase64 = hexToBase64(encryptedSessionKeyHex);
+
+  // 6. Sign message with SM2 using SM3 hash internally
+    const signatureHex = sm2.doSignature(
+        plainText,
+        privateKeyHex,
+        { hash: false }
+    );
+  const signatureBase64 = hexToBase64(signatureHex);
+
+  // 7. POST payload to API with PascalCase keys expected by server
+  const payload = {
+    RecipientId: recipientId,
+    EncryptedMessage: encryptedMessageBase64,
+    EncryptedSessionKey: encryptedSessionKeyBase64,
+    Signature: signatureBase64,
+    Nonce: nonce,
+    Timestamp: timestamp
+  };
+
+  const res = await api.post('/message/send', payload);
+  return res.data;
+}

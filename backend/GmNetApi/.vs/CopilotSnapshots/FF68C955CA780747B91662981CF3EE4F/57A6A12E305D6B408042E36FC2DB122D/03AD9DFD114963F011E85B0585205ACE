@@ -1,0 +1,32 @@
+﻿using GmNetApi.Models;
+using BCrypt.Net;
+
+namespace GmNetApi.Data
+{
+	public static class DbInitializer
+	{
+		public static void Seed(ApplicationDbContext context)
+		{
+			var admin = context.Users.FirstOrDefault(u => u.Username == "admin");
+
+			if (admin == null)
+			{
+				admin = new User
+				{
+					Username = "admin",
+					PasswordHash = BCrypt.Net.BCrypt.HashPassword("Admin@123"),
+					Role = "Admin"
+				};
+
+				context.Users.Add(admin);
+				context.SaveChanges();
+			}
+			else
+			{
+				admin.Role = "Admin";
+				context.SaveChanges();
+			}
+		}
+
+	}
+}

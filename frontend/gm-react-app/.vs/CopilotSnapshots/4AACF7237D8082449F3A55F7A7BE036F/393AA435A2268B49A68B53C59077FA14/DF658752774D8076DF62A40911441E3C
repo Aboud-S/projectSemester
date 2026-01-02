@@ -1,0 +1,48 @@
+﻿import React, { useState } from 'react';
+import { generateSM2KeyPair, makePrivatePemFromHex, encryptPrivateKeyPem } from '../utils/crypto';
+import { spkiDerBase64FromPublicHex, derBase64ToPem } from '../utils/spki';
+import axios from 'axios';
+
+export default function KeyManager({ onRegisterCompleted }) {
+  const [passphrase, setPassphrase] = useState('');
+  const [username, setUsername] = useState('');
+  const [generating, setGenerating] = useState(false);
+
+  const handleGenerateAndRegister = async () => {
+    setGenerating(true);
+    try {
+      const pair = generateSM2KeyPair();
+      const privatePem = makePrivatePemFromHex(pair.privateKeyHex);
+
+      // Build SPKI DER base64 from public hex
+      const publicSpkiBase64 = spkiDerBase64FromPublicHex(pair.publicKeyHex);
+      const publicSpkiPem = derBase64ToPem(publicSpkiBase64, 'PUBLIC KEY');
+
+      // request server to sign SPKI DER base64
+      const certResp = await axios.post('/api/auth/cert/create', { publicKeyBase64: publicSpkiBase64, subjectCN: username });
+      const certificatePem = certResp.data.certificatePem;
+
+      // encrypt private key with passphrase
+      const encrypted = await encryptPrivateKeyPem(privatePem, passphrase || '');
+      // call registration API - send SPKI PEM and certificate PEM
+      const regResp = await axios.post('/api/auth/register', { username, password: passphrase, publicKey: publicSpkiPem, certificate: certificatePem });
+      if (regResp.status === 200) {
+        onRegisterCompleted && onRegisterCompleted({ username });
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Failed to register: ' + (err.response?.data?.message || err.message));
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  return (
+    <div>
+      <h3>Key Manager</h3>
+      <input placeholder="username" value={username} onChange={e => setUsername(e.target.value)} />
+      <input placeholder="passphrase" type="password" value={passphrase} onChange={e => setPassphrase(e.target.value)} />
+      <button onClick={handleGenerateAndRegister} disabled={generating}>Generate Keys & Register</button>
+    </div>
+  );
+}

@@ -1,0 +1,8 @@
+﻿using System;
+using System.ComponentModel.DataAnnotations;
+namespace GmNetApi.DTOs;
+public class SendMessageDto {
+    [Required] public string PlainText { get; set; } = string.Empty;
+    [Required] public string Nonce { get; set; } = string.Empty;
+    [Required] public DateTime Timestamp { get; set; }
+}

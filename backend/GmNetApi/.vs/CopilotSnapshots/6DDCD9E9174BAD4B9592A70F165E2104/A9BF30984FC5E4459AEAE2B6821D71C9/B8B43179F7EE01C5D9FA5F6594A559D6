@@ -1,0 +1,35 @@
+﻿using System;
+// Note: This is a stub implementation. For a real Kyber integration use a reputable PQC library.
+// This stub uses simple random bytes for keys/secrets and should only be used for demo/testing.
+
+namespace GmNetApi.Services;
+
+public class KyberService : IKyberService
+{
+    private readonly SecureRandom _rnd = new SecureRandom();
+
+    public (byte[] publicKey, byte[] privateKey) GenerateKeyPair()
+    {
+        var pub = new byte[64];
+        var priv = new byte[64];
+        _rnd.NextBytes(pub);
+        _rnd.NextBytes(priv);
+        return (pub, priv);
+    }
+
+    public (byte[] ciphertext, byte[] sharedSecret) Encapsulate(byte[] recipientPublicKey)
+    {
+        var ct = new byte[80];
+        var ss = new byte[32];
+        _rnd.NextBytes(ct);
+        _rnd.NextBytes(ss);
+        return (ct, ss);
+    }
+
+    public byte[] Decapsulate(byte[] ciphertext, byte[] recipientPrivateKey)
+    {
+        var ss = new byte[32];
+        _rnd.NextBytes(ss);
+        return ss;
+    }
+}

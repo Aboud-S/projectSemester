@@ -1,0 +1,83 @@
+﻿using System;
+using System.Security.Claims;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using GmNetApi.Data;
+using GmNetApi.DTOs;
+using GmNetApi.Services;
+using Microsoft.EntityFrameworkCore;
+using Org.BouncyCastle.Security;
+using Org.BouncyCastle.Asn1.X509;
+using System.Linq;
+using Org.BouncyCastle.Asn1.Pkcs;
+namespace GmNetApi.Controllers;
+[Authorize]
+[ApiController]
+[Route("api/[controller]")]
+public class MessageController : ControllerBase {
+    private readonly ApplicationDbContext _context;
+    private readonly Sm3HashService _sm3HashService;
+    private readonly Sm2SignatureService _sm2SignatureService;
+    private readonly Sm4EncryptionService _sm4EncryptionService;
+    private readonly Bb84SimulationService _bb84Service;
+    private readonly ReplayProtectionService _replayProtectionService;
+    private readonly LoggingService _loggingService;
+    private readonly StatisticalAnalysisService _statisticalAnalysisService;
+
+    public MessageController(ApplicationDbContext c, Sm3HashService sm3, Sm2SignatureService sm2, Sm4EncryptionService sm4, Bb84SimulationService bb84, ReplayProtectionService replay, LoggingService log, StatisticalAnalysisService stats) {
+        _context = c; _sm3HashService = sm3; _sm2SignatureService = sm2; _sm4EncryptionService = sm4; _bb84Service = bb84; _replayProtectionService = replay; _loggingService = log; _statisticalAnalysisService = stats;
+    }
+    
+    [HttpPost("send")]
+    public async Task<IActionResult> SendMessage(SendMessageDto sendMessageDto) {
+        
+        var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier);
+        if (userIdClaim == null) return Unauthorized();
+        
+        var userId = int.Parse(userIdClaim.Value);
+        var user = await _context.Users.FindAsync(userId);
+        
+        if (user == null) return NotFound("User not found.");
+
+        if (!await _replayProtectionService.IsNonceValid(sendMessageDto.Nonce, sendMessageDto.Timestamp)) {
+            await _loggingService.LogSecurityEvent(userId, "ReplayAttack", "Invalid nonce or timestamp.");
+            return BadRequest("Invalid nonce or timestamp. Possible replay attack.");
+        }
+
+        var sessionKey = _bb84Service.GenerateSharedKey();
+        
+        await _loggingService.LogSecurityEvent(userId, "QKD", "BB84 simulation completed.");
+        
+        var messageHash = _sm3HashService.ComputeHash(sendMessageDto.PlainText);
+        var privateKey = PrivateKeyFactory.CreateKey(Convert.FromBase64String(user.Sm2PrivateKey));
+        var signature = _sm2SignatureService.Sign(messageHash, privateKey);
+        
+        await _loggingService.LogSecurityEvent(userId, "DigitalSignature", "Message signed with SM2.");
+        
+        var encryptedMessage = _sm4EncryptionService.Encrypt(sendMessageDto.PlainText, sessionKey);
+        var publicKey = PublicKeyFactory.CreateKey(Convert.FromBase64String(user.Sm2PublicKey));
+        var isSignatureValid = _sm2SignatureService.Verify(messageHash, signature, publicKey);
+        
+        await _loggingService.LogSecurityEvent(userId, "SignatureVerification", $"Verification result: {isSignatureValid}");
+        
+        var entropy = _statisticalAnalysisService.CalculateShannonEntropy(encryptedMessage);
+        var frequency = _statisticalAnalysisService.GetByteFrequencyDistribution(encryptedMessage);
+
+        var response = new MessageResponseDto {
+            OriginalMessage = sendMessageDto.PlainText,
+            EncryptedMessageBase64 = Convert.ToBase64String(encryptedMessage),
+            SignatureBase64 = Convert.ToBase64String(signature),
+            IsSignatureValid = isSignatureValid,
+            ShannonEntropy = entropy,
+            ByteFrequencyDistribution = frequency.OrderBy(kv => kv.Key).ToDictionary(kv => kv.Key, kv => kv.Value)
+        };
+        return Ok(response);
+    }
+    
+    [HttpGet("logs")]
+    public async Task<IActionResult> GetLogs() {
+        var logs = await _context.SecurityLogs.OrderByDescending(l => l.Timestamp).ToListAsync();
+        return Ok(logs);
+    }
+}

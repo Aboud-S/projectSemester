@@ -1,0 +1,25 @@
+﻿using System;
+using System.Linq;
+using System.Threading.Tasks;
+using GmNetApi.Data;
+using GmNetApi.Models;
+using Microsoft.EntityFrameworkCore;
+namespace GmNetApi.Services;
+
+public class ReplayProtectionService {
+    
+    private readonly ApplicationDbContext _context;
+    private readonly TimeSpan _tolerance = TimeSpan.FromMinutes(5);
+    
+    public ReplayProtectionService(ApplicationDbContext context) { _context = context; }
+    
+    public async Task<bool> IsNonceValid(string nonce, DateTime timestamp) {
+        
+        if (Math.Abs((DateTime.UtcNow - timestamp).TotalMinutes) > _tolerance.TotalMinutes) { return false; }
+        if (await _context.NonceRecords.AnyAsync(n => n.Nonce == nonce)) { return false; }
+        _context.NonceRecords.Add(new NonceRecord { Nonce = nonce, Timestamp = timestamp });
+        await _context.SaveChangesAsync();
+        return true;
+    
+    }
+}

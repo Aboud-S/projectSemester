@@ -1,0 +1,114 @@
+﻿import { sm2, sm3, sm4 } from 'sm-crypto';
+import api from '../services/api';
+import { getEncryptedPrivateKey } from './storage';
+import { decryptString, hexToBase64 } from './crypto';
+
+function hexToBytes(hex) {
+  const len = hex.length / 2;
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  }
+  return out;
+}
+
+function base64ToHex(base64) {
+  const binary = atob(base64);
+  let hex = '';
+  for (let i = 0; i < binary.length; i++) {
+    hex += binary.charCodeAt(i).toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+export async function sendMessage({ recipientId, plainText, nonce, timestamp, username, passphrase }) {
+  // 1. get your encrypted privateKeyHex and decrypt
+  const encHexRecord = await getEncryptedPrivateKey(`${username}:hex`);
+  if (!encHexRecord) throw new Error('No encrypted private key hex found for user');
+  const privateKeyHex = await decryptString(encHexRecord, passphrase);
+
+  // 2. get recipient public key hex from server
+  const resp = await api.get(`/users/${recipientId}/public`);
+    const recipientPublicHex = resp.data.publicKeySpkiHex 
+    //const recipientPublicHex = resp.data.publicKeyHex || resp.data.publicKeySpkiHex || resp.data.publicKey || null;
+  if (!recipientPublicHex) throw new Error('Recipient public key not available');
+
+  // 3. generate random 16-byte session key (SM4 key)
+  const sessionKeyBytes = crypto.getRandomValues(new Uint8Array(16));
+  const sessionKeyHex = Array.from(sessionKeyBytes).map(b => b.toString(16).padStart(2, '0')).join('');
+
+  // 4. SM4 encrypt plainText
+  const encryptedMessageHex = sm4.encrypt(plainText, sessionKeyHex);
+  const encryptedMessageBase64 = hexToBase64(encryptedMessageHex);
+
+  // 5. Encrypt session key with recipient SM2 public key (hex output)
+  const encryptedSessionKeyHex = sm2.doEncrypt(sessionKeyHex, recipientPublicHex, 1);
+  const encryptedSessionKeyBase64 = hexToBase64(encryptedSessionKeyHex);
+
+  // 6. Sign message with SM2 using SM3 hash internally
+    const signatureHex = sm2.doSignature(
+        plainText,
+        privateKeyHex,
+        { hash: false }
+    );
+  const signatureBase64 = hexToBase64(signatureHex);
+
+  // 7. POST payload to API with PascalCase keys expected by server
+  const payload = {
+    RecipientId: recipientId,
+    EncryptedMessage: encryptedMessageBase64,
+    EncryptedSessionKey: encryptedSessionKeyBase64,
+    Signature: signatureBase64,
+    Nonce: nonce,
+    Timestamp: timestamp
+  };
+
+  const res = await api.post('/message/send', payload);
+  return res.data;
+}
+
+/**
+ * Decrypts and verifies an incoming message object.
+ * Expects message object with fields: EncryptedMessage (base64), EncryptedSessionKey (base64), Signature (base64), SenderPublic (hex) or SenderId
+ */
+export async function receiveMessage({ message, username, passphrase }) {
+  if (!message) throw new Error('No message provided');
+
+  // 1. Get recipient private key (decrypt local storage)
+  const encHexRecord = await getEncryptedPrivateKey(`${username}:hex`);
+  if (!encHexRecord) throw new Error('No encrypted private key hex found for user');
+  const privateKeyHex = await decryptString(encHexRecord, passphrase);
+
+  // 2. Get sender public key (try message.SenderPublic first, otherwise fetch by id)
+  let senderPublicHex = message.SenderPublic || message.senderPublic || message.senderPublicKeyHex || message.senderPublicKey || null;
+  if (!senderPublicHex && (message.SenderId || message.senderId || message.sender)) {
+    const senderId = message.SenderId || message.senderId || message.sender;
+    const resp = await api.get(`/users/${senderId}/public`);
+    senderPublicHex = resp.data.publicKeyHex || resp.data.publicKeySpkiHex || resp.data.publicKey || null;
+  }
+  if (!senderPublicHex) throw new Error('Sender public key not available');
+
+  // 3. Convert base64 payloads back to hex
+  const encryptedSessionKeyHex = base64ToHex(message.EncryptedSessionKey || message.encryptedSessionKey || message.encryptedSessionKeyBase64 || message.EncryptedSessionKeyBase64);
+  const encryptedMessageHex = base64ToHex(message.EncryptedMessage || message.encryptedMessage || message.encryptedMessageBase64 || message.EncryptedMessageBase64);
+  const signatureHex = base64ToHex(message.Signature || message.signature || message.SignatureBase64 || message.signatureBase64);
+
+  // 4. Decrypt session key using recipient private key (SM2)
+  const sessionKeyHex = sm2.doDecrypt(encryptedSessionKeyHex, privateKeyHex, 1);
+
+  // 5. Decrypt message using SM4 and the session key
+  const decryptedMessage = sm4.decrypt(encryptedMessageHex, sessionKeyHex);
+
+  // 6. Verify signature using sender public key (SM2)
+    const isSignatureValid = sm2.doVerifySignature(
+        decryptedMessage,
+        signatureHex,
+        senderPublicHex,
+        { hash: false }
+    );
+
+  return {
+    decryptedMessage,
+    isSignatureValid
+  };
+}

@@ -1,0 +1,84 @@
+﻿import { sm2, sm3, sm4 } from 'sm-crypto';
+import api from '../services/api';
+import { getEncryptedPrivateKey } from './storage';
+import { decryptString, hexToBase64 } from './crypto';
+
+function hexToBytes(hex) {
+  const len = hex.length / 2;
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  }
+  return out;
+}
+
+// Ensure integer is encoded as ASN.1 INTEGER with minimal octets and a leading 0x00 if MSB is 1
+function encodeAsn1IntegerHex(hex) {
+  // strip leading zeros
+  hex = hex.replace(/^0+/, '');
+  if (hex.length === 0) hex = '00';
+  const firstByte = parseInt(hex.substr(0, 2), 16);
+  // if high bit set, prepend 00
+  if (firstByte & 0x80) {
+    hex = '00' + hex;
+  }
+  const len = hex.length / 2;
+  const lenHex = len.toString(16).padStart(2, '0');
+  return '02' + lenHex + hex;
+}
+
+// r||s (each as hex) -> DER hex sequence
+function rsToDerHex(rHex, sHex) {
+  const rInt = encodeAsn1IntegerHex(rHex);
+  const sInt = encodeAsn1IntegerHex(sHex);
+  const seqBody = rInt + sInt;
+  const seqLen = (seqBody.length / 2).toString(16).padStart(2, '0');
+  return '30' + seqLen + seqBody;
+}
+
+export async function sendMessage({ recipientId, plainText, nonce, timestamp, username, passphrase }) {
+  // 1. get your encrypted privateKeyHex and decrypt
+  const encHexRecord = await getEncryptedPrivateKey(`${username}:hex`);
+  if (!encHexRecord) throw new Error('No encrypted private key hex found for user');
+  const privateKeyHex = await decryptString(encHexRecord, passphrase);
+
+  // 2. get recipient public key hex from server
+  const resp = await api.get(`/users/${recipientId}/public`);
+  const recipientPublicHex = resp.data.publicKeyHex || resp.data.publicKeySpkiHex || resp.data.publicKey || null;
+  if (!recipientPublicHex) throw new Error('Recipient public key not available');
+
+  // 3. generate random 16-byte session key (SM4 key)
+  const sessionKeyBytes = crypto.getRandomValues(new Uint8Array(16));
+  const sessionKeyHex = Array.from(sessionKeyBytes).map(b => b.toString(16).padStart(2, '0')).join('');
+
+  // 4. SM4 encrypt plainText
+  const encryptedMessageHex = sm4.encrypt(plainText, sessionKeyHex);
+  const encryptedMessageBase64 = hexToBase64(encryptedMessageHex);
+
+  // 5. Encrypt session key with recipient SM2 public key (hex output)
+  const encryptedSessionKeyHex = sm2.doEncrypt(sessionKeyHex, recipientPublicHex, 1);
+  const encryptedSessionKeyBase64 = hexToBase64(encryptedSessionKeyHex);
+
+  // 6. Sign message: compute SM3 hash, sign hash, convert r||s -> DER -> base64
+  const hashHex = sm3(plainText); // sm3 returns hex string
+  // sm2.doSignature when using {hash: true} expects the input to be hex of the hash in sm-crypto
+  const sigRsHex = sm2.doSignature(hashHex, privateKeyHex, { hash: true });
+  // sm-crypto usually returns r||s hex (split in half)
+  const rHex = sigRsHex.slice(0, sigRsHex.length / 2);
+  const sHex = sigRsHex.slice(sigRsHex.length / 2);
+  const derHex = rsToDerHex(rHex, sHex);
+  const signatureBase64 = hexToBase64(derHex);
+
+  // 7. POST payload to API with PascalCase keys expected by server
+  const payload = {
+    RecipientId: recipientId,
+    EncryptedMessage: encryptedMessageBase64,
+    EncryptedSessionKey: encryptedSessionKeyBase64,
+    Signature: signatureBase64,
+    Nonce: nonce,
+    Timestamp: timestamp
+  };
+
+  const res = await api.post('/message/send', payload);
+  return res.data;
+}

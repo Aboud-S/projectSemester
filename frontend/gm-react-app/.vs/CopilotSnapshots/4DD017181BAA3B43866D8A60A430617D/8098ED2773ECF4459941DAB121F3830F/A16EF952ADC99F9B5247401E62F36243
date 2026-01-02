@@ -1,0 +1,109 @@
+﻿import React, { useState, useEffect } from 'react';
+import { useParams, Link } from 'react-router-dom';
+import api from '../services/api';
+import { useAuth } from '../context/AuthContext';
+import { receiveMessage } from '../utils/messageCrypto';
+
+const MessageViewPage = () => {
+    const { id } = useParams();
+    const { user } = useAuth();
+    const [message, setMessage] = useState(null);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState('');
+
+    const [passphrase, setPassphrase] = useState('');
+    const [decrypting, setDecrypting] = useState(false);
+    const [decryptError, setDecryptError] = useState('');
+    const [localDecryptedMessage, setLocalDecryptedMessage] = useState(null);
+    const [localSignatureValid, setLocalSignatureValid] = useState(null);
+
+    useEffect(() => {
+        const fetchMessage = async () => {
+            try {
+                const response = await api.get(`/message/view/${id}`);
+                setMessage(response.data);
+                console.log('Fetched message data:', response.data);
+            } catch (err) {
+                setError('Failed to load message. You may not be the recipient.');
+            } finally {
+                setLoading(false);
+            }
+        };
+
+        fetchMessage();
+    }, [id]);
+
+    const handleDecrypt = async () => {
+        setDecryptError('');
+        setDecrypting(true);
+        setLocalDecryptedMessage(null);
+        setLocalSignatureValid(null);
+        try {
+            if (!user?.username) throw new Error('No username available');
+            const result = await receiveMessage({ message, username: user.username, passphrase });
+            setLocalDecryptedMessage(result.decryptedMessage);
+            setLocalSignatureValid(result.isSignatureValid);
+        } catch (err) {
+            console.error('Decrypt error', err);
+            setDecryptError(err.message || 'Failed to decrypt message.');
+        } finally {
+            setDecrypting(false);
+        }
+    };
+
+    if (loading) {
+        return <p>Loading message...</p>;
+    }
+
+    if (error) {
+        return (
+            <div>
+                <p style={{ color: 'red' }}>{error}</p>
+                <Link to="/inbox">Back to Inbox</Link>
+            </div>
+        );
+    }
+
+    return (
+        <div>
+            <h1>Message Details</h1>
+            <Link to="/inbox">Back to Inbox</Link>
+            {message && (
+                <div style={{ marginTop: '20px' }}>
+                    <p><strong>From:</strong> {message.senderUsername}</p>
+                    <p><strong>Received:</strong> {new Date(message.timestamp).toLocaleString()}</p>
+                    <p><strong>Server Signature:</strong> {message.isSignatureValid === undefined ? 'Unknown' : (message.isSignatureValid ? 'Valid' : 'Invalid')}</p>
+                    <hr />
+                    <h3>Message Content (server):</h3>
+                    <p>{message.decryptedMessage || '[Encrypted on server]'}</p>
+
+                    <hr />
+                    <h3>Decrypt Locally</h3>
+                    <p>Enter your passphrase to decrypt and verify locally using your private key.</p>
+                    <div>
+                        <input
+                            type="password"
+                            placeholder="Passphrase"
+                            value={passphrase}
+                            onChange={(e) => setPassphrase(e.target.value)}
+                        />
+                        <button onClick={handleDecrypt} disabled={decrypting || !passphrase}>
+                            {decrypting ? 'Decrypting...' : 'Decrypt & Verify'}
+                        </button>
+                    </div>
+                    {decryptError && <p style={{ color: 'red' }}>{decryptError}</p>}
+
+                    {localDecryptedMessage !== null && (
+                        <div style={{ marginTop: '16px' }}>
+                            <p><strong>Local Signature:</strong> {localSignatureValid ? 'Valid' : 'Invalid'}</p>
+                            <h4>Decrypted Message (local):</h4>
+                            <p>{localDecryptedMessage}</p>
+                        </div>
+                    )}
+                </div>
+            )}
+        </div>
+    );
+};
+
+export default MessageViewPage;

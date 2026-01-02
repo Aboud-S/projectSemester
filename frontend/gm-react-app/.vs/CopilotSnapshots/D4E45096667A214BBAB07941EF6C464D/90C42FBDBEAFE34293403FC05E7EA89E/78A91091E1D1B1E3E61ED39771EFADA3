@@ -1,0 +1,33 @@
+﻿import React from 'react';
+import { useAuth } from '../context/AuthContext';
+import { useNavigate, Link } from 'react-router-dom';
+import SendMessageForm from '../components/SendMessageForm';
+
+const MainPage = () => {
+    const { user, logout } = useAuth();
+    const navigate = useNavigate();
+
+    const handleLogout = () => {
+        logout();
+        navigate('/');
+    };
+
+    return (
+        <div>
+            <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <h1>Welcome, {user?.username} ({user?.role})</h1>
+                <div>
+                    <Link to="/inbox" style={{ marginRight: '10px' }}>Inbox</Link>
+                    {user?.role === 'Admin' && (
+                        <Link to="/logs" style={{ marginRight: '10px' }}>View Logs</Link>
+                    )}
+                    <button onClick={handleLogout}>Logout</button>
+                </div>
+            </header>
+            <hr />
+            <SendMessageForm />
+        </div>
+    );
+};
+
+export default MainPage;

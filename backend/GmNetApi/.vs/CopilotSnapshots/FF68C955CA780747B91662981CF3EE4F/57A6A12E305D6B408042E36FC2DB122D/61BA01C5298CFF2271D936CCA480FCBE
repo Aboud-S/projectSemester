@@ -1,0 +1,15 @@
+﻿using System;
+using System.ComponentModel.DataAnnotations;
+namespace GmNetApi.DTOs;
+
+public class SendP2PMessageDto
+{
+    [Required]
+    public int RecipientId { get; set; }
+    [Required]
+    public string PlainText { get; set; } = string.Empty;
+    [Required]
+    public string Nonce { get; set; } = string.Empty;
+    [Required]
+    public DateTime Timestamp { get; set; }
+}

@@ -1,0 +1,64 @@
+﻿using System.Linq;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using GmNetApi.Data;
+using GmNetApi.Services;
+using Org.BouncyCastle.Crypto.Parameters;
+using Org.BouncyCastle.Asn1.X509;
+using Org.BouncyCastle.Security;
+
+namespace GmNetApi.Controllers
+{
+    [Authorize]
+    [ApiController]
+    [Route("api/[controller]")]
+    public class UsersController : ControllerBase
+    {
+        private readonly ApplicationDbContext _context;
+        private readonly Sm2SignatureService _sm2Service;
+
+        public UsersController(ApplicationDbContext context, Sm2SignatureService sm2Service)
+        {
+            _context = context;
+            _sm2Service = sm2Service;
+        }
+
+        [HttpGet("{id}/public")]
+        public IActionResult GetPublicKey(int id)
+        {
+            var user = _context.Users.Find(id);
+            if (user == null) return NotFound();
+
+            string pem = string.IsNullOrEmpty(user.PublicKey) ? null : user.PublicKey;
+            string spkiBase64 = null;
+            string publicKeyHex = null;
+
+            try
+            {
+                if (!string.IsNullOrEmpty(pem))
+                {
+                    var pk = _sm2Service.ReadPublicKeyFromPemOrBase64(pem);
+                    if (pk != null)
+                    {
+                        // SPKI DER base64
+                        var spki = SubjectPublicKeyInfoFactory.CreateSubjectPublicKeyInfo(pk);
+                        spkiBase64 = System.Convert.ToBase64String(spki.GetEncoded());
+
+                        // raw uncompressed public point hex (if EC key)
+                        if (pk is ECPublicKeyParameters ecPub)
+                        {
+                            var q = ecPub.Q.GetEncoded(false); // uncompressed (0x04 | X | Y)
+                            publicKeyHex = System.BitConverter.ToString(q).Replace("-", "").ToLowerInvariant();
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // ignore parsing errors and return whatever available
+            }
+
+            return Ok(new { publicKeyPem = pem, publicKeySpkiBase64 = spkiBase64, publicKeyHex = publicKeyHex });
+        }
+    }
+}

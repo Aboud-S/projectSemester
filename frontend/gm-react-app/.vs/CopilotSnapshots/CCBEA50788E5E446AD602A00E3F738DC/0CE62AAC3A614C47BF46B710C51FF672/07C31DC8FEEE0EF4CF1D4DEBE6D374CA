@@ -1,0 +1,58 @@
+﻿import React, { useState, useEffect } from 'react';
+import { useParams, Link } from 'react-router-dom';
+import api from '../services/api';
+
+const MessageViewPage = () => {
+    const { id } = useParams();
+    const [message, setMessage] = useState(null);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState('');
+
+    useEffect(() => {
+        const fetchMessage = async () => {
+            try {
+                const response = await api.get(`/message/view/${id}`);
+                setMessage(response.data);
+                console.log('Fetched message data:', response.data);
+            } catch (err) {
+                setError('Failed to load message. You may not be the recipient.');
+            } finally {
+                setLoading(false);
+            }
+        };
+
+        fetchMessage();
+    }, [id]);
+
+    if (loading) {
+        return <p>Loading message...</p>;
+    }
+
+    if (error) {
+        return (
+            <div>
+                <p style={{ color: 'red' }}>{error}</p>
+                <Link to="/inbox">Back to Inbox</Link>
+            </div>
+        );
+    }
+
+    return (
+        <div>
+            <h1>Message Details</h1>
+            <Link to="/inbox">Back to Inbox</Link>
+            {message && (
+                <div style={{ marginTop: '20px' }}>
+                    <p><strong>From:</strong> {message.senderUsername}</p>
+                    <p><strong>Received:</strong> {new Date(message.timestamp).toLocaleString()}</p>
+                    <p><strong>Signature:</strong> {message.isSignatureValid ? 'Valid' : 'Invalid'}</p>
+                    <hr />
+                    <h3>Message Content:</h3>
+                    <p>{message.decryptedMessage}</p>
+                </div>
+            )}
+        </div>
+    );
+};
+
+export default MessageViewPage;
